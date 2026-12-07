@@ -244,18 +244,16 @@ fun NowPlayingPane(
         }
 
         if (landscape) {
-            // Обложката отляво, заема наличната височина; текст и бутони отдясно
-            Row(
-                Modifier.weight(1f).fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Cover(artwork, Modifier.fillMaxHeight().aspectRatio(1f, matchHeightConstraintsFirst = true))
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                    TrackText(np)
-                    Spacer(Modifier.height(8.dp))
-                    Controls(np, isFav, onToggle, onFav)
-                }
+            // Обложката заема свободната височина, под нея изпълнител и песен,
+            // а най-долу бутоните и звукът на един ред (за мултимедия в кола)
+            Cover(artwork, Modifier.weight(1f).aspectRatio(1f, matchHeightConstraintsFirst = true))
+            Spacer(Modifier.height(6.dp))
+            TrackText(np)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                FavButton(np, isFav, onFav)
+                PlayButton(np, onToggle, 56)
+                Spacer(Modifier.width(8.dp))
+                VolumeSlider(volume, maxVolume, onVolume, Modifier.weight(1f))
             }
         } else {
             Cover(
@@ -264,10 +262,14 @@ fun NowPlayingPane(
             )
             Spacer(Modifier.height(10.dp))
             TrackText(np)
-            Controls(np, isFav, onToggle, onFav)
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                FavButton(np, isFav, onFav)
+                PlayButton(np, onToggle, 64)
+                Spacer(Modifier.width(48.dp))
+            }
+            VolumeSlider(volume, maxVolume, onVolume, Modifier.fillMaxWidth())
         }
-
-        VolumeRow(volume, maxVolume, onVolume)
     }
 }
 
@@ -290,20 +292,32 @@ private fun Cover(artwork: String?, modifier: Modifier) {
     }
 }
 
+/** Два реда: изпълнител отгоре, песен отдолу. */
 @Composable
 private fun TrackText(np: NowPlaying) {
+    val top: String
+    val bottom: String?
+    when {
+        np.artist != null -> { top = np.artist; bottom = np.title }
+        np.title != null -> { top = np.title; bottom = null }
+        np.station == null -> { top = "Изберете станция"; bottom = null }
+        else -> { top = np.station.name; bottom = null }
+    }
     Text(
-        np.title ?: if (np.station == null) "Изберете станция" else "",
+        top,
         style = MaterialTheme.typography.titleLarge,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Bold,
         textAlign = TextAlign.Center,
-        maxLines = 2, overflow = TextOverflow.Ellipsis,
+        maxLines = 1, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth(),
     )
     Text(
-        np.artist ?: "",
-        style = MaterialTheme.typography.bodyLarge,
+        bottom ?: "",
+        style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
         maxLines = 1, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth(),
     )
     if (np.hasError) {
         Text(
@@ -315,31 +329,32 @@ private fun TrackText(np: NowPlaying) {
 }
 
 @Composable
-private fun Controls(np: NowPlaying, isFav: Boolean, onToggle: () -> Unit, onFav: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-        IconButton(onClick = onFav, enabled = np.station != null) {
-            Icon(
-                if (isFav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                contentDescription = "Любима",
-                tint = if (isFav) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
-            )
-        }
-        FilledIconButton(onClick = onToggle, modifier = Modifier.size(64.dp)) {
-            when {
-                np.isBuffering -> CircularProgressIndicator(
-                    Modifier.size(28.dp), strokeWidth = 3.dp, color = MaterialTheme.colorScheme.onPrimary,
-                )
-                np.isPlaying -> Icon(Icons.Filled.Stop, "Спри", Modifier.size(36.dp))
-                else -> Icon(Icons.Filled.PlayArrow, "Пусни", Modifier.size(36.dp))
-            }
-        }
-        Spacer(Modifier.width(48.dp))
+private fun FavButton(np: NowPlaying, isFav: Boolean, onFav: () -> Unit) {
+    IconButton(onClick = onFav, enabled = np.station != null) {
+        Icon(
+            if (isFav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+            contentDescription = "Любима",
+            tint = if (isFav) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
 @Composable
-private fun VolumeRow(volume: Int, maxVolume: Int, onVolume: (Int) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun PlayButton(np: NowPlaying, onToggle: () -> Unit, sizeDp: Int) {
+    FilledIconButton(onClick = onToggle, modifier = Modifier.size(sizeDp.dp)) {
+        when {
+            np.isBuffering -> CircularProgressIndicator(
+                Modifier.size((sizeDp / 2).dp), strokeWidth = 3.dp, color = MaterialTheme.colorScheme.onPrimary,
+            )
+            np.isPlaying -> Icon(Icons.Filled.Stop, "Спри", Modifier.size((sizeDp * 0.55f).dp))
+            else -> Icon(Icons.Filled.PlayArrow, "Пусни", Modifier.size((sizeDp * 0.55f).dp))
+        }
+    }
+}
+
+@Composable
+private fun VolumeSlider(volume: Int, maxVolume: Int, onVolume: (Int) -> Unit, modifier: Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.AutoMirrored.Filled.VolumeDown, null)
         Slider(
             value = volume.toFloat(),

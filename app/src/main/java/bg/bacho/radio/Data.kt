@@ -333,30 +333,70 @@ object ArtworkFinder {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) = size > 200
     }
 
+    /**
+     * Търси обложка последователно: iTunes (US и BG), Deezer, MusicBrainz/Cover Art Archive.
+     * Ако песента я няма никъде – снимка на изпълнителя от Deezer.
+     */
     suspend fun find(artist: String, title: String): String? = withContext(Dispatchers.IO) {
         val key = "$artist|$title".lowercase()
         synchronized(cache) { cache[key] }?.let { return@withContext it }
-        val cleanTitle = title.replace(Regex("\\s*[(\\[].*?[)\\]]"), "").trim().ifBlank { title }
-        val url = runCatching { itunes("$artist $cleanTitle") }.getOrNull()
-            ?: runCatching { deezer(artist, cleanTitle) }.getOrNull()
+        val a = artist.trim()
+        val t = title.replace(Regex("\\s*[(\\[].*?[)\\]]"), "").trim().ifBlank { title }
+        val attempts: List<() -> String?> = listOf(
+            { itunes("$a $t", "US") },
+            { itunes("$a $t", "BG") },
+            { deezer("artist:\"$a\" track:\"$t\"") },
+            { deezer("$a $t") },
+            { musicBrainz(a, t) },
+            { deezerArtist(a) },
+        )
+        var url: String? = null
+        for (attempt in attempts) {
+            url = runCatching { attempt() }.getOrNull()
+            if (url != null) break
+        }
         if (url != null) synchronized(cache) { cache[key] = url }
         url
     }
 
-    private fun itunes(term: String): String? {
-        val q = URLEncoder.encode(term, "UTF-8")
-        val o = JSONObject(Http.get("https://itunes.apple.com/search?term=$q&media=music&entity=song&limit=1"))
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    private fun itunes(term: String, country: String): String? {
+        val o = JSONObject(Http.get("https://itunes.apple.com/search?term=${enc(term)}&media=music&entity=song&limit=1&country=$country"))
         val arr = o.optJSONArray("results") ?: return null
         if (arr.length() == 0) return null
         val art = arr.getJSONObject(0).optString("artworkUrl100")
         return art.takeIf { it.isNotBlank() }?.replace("100x100bb", "600x600bb")
     }
 
-    private fun deezer(artist: String, title: String): String? {
-        val q = URLEncoder.encode("artist:\"$artist\" track:\"$title\"", "UTF-8")
-        val o = JSONObject(Http.get("https://api.deezer.com/search?limit=1&q=$q"))
+    private fun deezer(q: String): String? {
+        val o = JSONObject(Http.get("https://api.deezer.com/search?limit=1&q=${enc(q)}"))
         val arr = o.optJSONArray("data") ?: return null
         if (arr.length() == 0) return null
         return arr.getJSONObject(0).optJSONObject("album")?.optString("cover_xl")?.takeIf { it.isNotBlank() }
+    }
+
+    private fun deezerArtist(artist: String): String? {
+        val o = JSONObject(Http.get("https://api.deezer.com/search/artist?limit=1&q=${enc(artist)}"))
+        val arr = o.optJSONArray("data") ?: return null
+        if (arr.length() == 0) return null
+        val pic = arr.getJSONObject(0).optString("picture_xl")
+        // Deezer връща празна сива картинка, когато няма снимка ("/artist//")
+        return pic.takeIf { it.isNotBlank() && !it.contains("/artist//") }
+    }
+
+    private fun musicBrainz(artist: String, title: String): String? {
+        val q = enc("artist:\"$artist\" AND recording:\"$title\"")
+        val o = JSONObject(Http.get("https://musicbrainz.org/ws/2/recording?query=$q&fmt=json&limit=3"))
+        val recs = o.optJSONArray("recordings") ?: return null
+        for (i in 0 until recs.length()) {
+            val rels = recs.getJSONObject(i).optJSONArray("releases") ?: continue
+            for (j in 0 until minOf(rels.length(), 3)) {
+                val id = rels.getJSONObject(j).optString("id").takeIf { it.isNotBlank() } ?: continue
+                val url = "https://coverartarchive.org/release/$id/front-500"
+                if (runCatching { Http.get(url, 1) }.isSuccess) return url
+            }
+        }
+        return null
     }
 }
