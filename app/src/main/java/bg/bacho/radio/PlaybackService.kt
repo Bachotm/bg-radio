@@ -62,7 +62,8 @@ class PlaybackService : MediaSessionService() {
             .setCallback(SessionCallback())
             .build()
 
-        scope.launch { player.volume = prefs.volume.first() }
+        // силата се управлява от системата (STREAM_MUSIC), плейърът е винаги на 100%
+        player.volume = 1f
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session

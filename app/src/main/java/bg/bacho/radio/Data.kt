@@ -5,7 +5,6 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.media3.common.MediaItem
@@ -34,10 +33,11 @@ data class Station(
     val url: String,
     val favicon: String = "",
     val tags: String = "",
+    val homepage: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("url", url)
-        .put("favicon", favicon).put("tags", tags)
+        .put("favicon", favicon).put("tags", tags).put("homepage", homepage)
 
     fun toMediaItem(): MediaItem {
         val uri = Uri.parse(url)
@@ -69,6 +69,7 @@ data class Station(
             url = o.getString("url"),
             favicon = o.optString("favicon"),
             tags = o.optString("tags"),
+            homepage = o.optString("homepage"),
         )
 
         fun fromMediaItem(item: MediaItem?): Station? {
@@ -101,7 +102,7 @@ class Prefs(context: Context) {
     private object K {
         val FAVORITES = stringPreferencesKey("favorites")
         val LAST = stringPreferencesKey("last_station")
-        val VOLUME = floatPreferencesKey("volume")
+        val LOGOS = stringPreferencesKey("logos")
         val AUTOPLAY_BOOT = booleanPreferencesKey("autoplay_boot")
         val AUTOPLAY_OPEN = booleanPreferencesKey("autoplay_open")
         val CACHE = stringPreferencesKey("stations_cache")
@@ -109,7 +110,8 @@ class Prefs(context: Context) {
 
     val favorites: Flow<List<Station>> = ds.data.map { Station.listFromJson(it[K.FAVORITES]) }
     val cachedStations: Flow<List<Station>> = ds.data.map { Station.listFromJson(it[K.CACHE]) }
-    val volume: Flow<Float> = ds.data.map { it[K.VOLUME] ?: 1f }
+    /** id на станция -> адрес на лого ("" = търсено, но не е намерено) */
+    val logos: Flow<Map<String, String>> = ds.data.map { parseMap(it[K.LOGOS]) }
     val lastStation: Flow<Station?> = ds.data.map { p ->
         p[K.LAST]?.let { runCatching { Station.fromJson(JSONObject(it)) }.getOrNull() }
     }
@@ -121,8 +123,21 @@ class Prefs(context: Context) {
         ds.edit { it[K.LAST] = s.toJson().toString() }
     }
 
-    suspend fun setVolume(v: Float) {
-        ds.edit { it[K.VOLUME] = v }
+    suspend fun setLogos(update: Map<String, String>) {
+        if (update.isEmpty()) return
+        ds.edit { p ->
+            val m = parseMap(p[K.LOGOS]).toMutableMap()
+            m.putAll(update)
+            p[K.LOGOS] = JSONObject(m as Map<*, *>).toString()
+        }
+    }
+
+    private fun parseMap(s: String?): Map<String, String> {
+        if (s.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val o = JSONObject(s)
+            o.keys().asSequence().associateWith { o.optString(it) }
+        }.getOrDefault(emptyMap())
     }
 
     suspend fun setAutoplayBoot(v: Boolean) {
@@ -156,17 +171,91 @@ class Prefs(context: Context) {
 // ---------------------------------------------------------------- Мрежа
 
 object Http {
-    fun get(url: String): String {
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 8000
-        c.readTimeout = 12000
-        c.setRequestProperty("User-Agent", "BgRadio/1.0 (Android)")
-        try {
-            if (c.responseCode !in 200..299) throw IOException("HTTP ${c.responseCode}")
-            return c.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            c.disconnect()
+    class Response(val body: String, val finalUrl: String)
+
+    fun get(url: String, maxBytes: Int = Int.MAX_VALUE): String = fetch(url, maxBytes).body
+
+    /** GET със следване на пренасочвания (вкл. http -> https) и ограничение на размера. */
+    fun fetch(url: String, maxBytes: Int = Int.MAX_VALUE): Response {
+        var current = url
+        repeat(6) {
+            val c = URL(current).openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 8000
+            c.readTimeout = 12000
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) BgRadio/1.1")
+            try {
+                val code = c.responseCode
+                if (code in 300..399) {
+                    val loc = c.getHeaderField("Location") ?: throw IOException("Пренасочване без адрес")
+                    current = URL(URL(current), loc).toString()
+                    return@repeat
+                }
+                if (code !in 200..299) throw IOException("HTTP $code")
+                val bytes = c.inputStream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    while (out.size() < maxBytes) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                return Response(String(bytes, Charsets.UTF_8), current)
+            } finally {
+                c.disconnect()
+            }
         }
+        throw IOException("Твърде много пренасочвания")
+    }
+}
+
+/** Търси лого на станция по сайта ѝ: apple-touch-icon / icon от HTML, после Google favicons. */
+object LogoFinder {
+    private val linkTag = Regex("<link\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val relAttr = Regex("rel\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+    private val hrefAttr = Regex("href\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+    private val sizesAttr = Regex("sizes\\s*=\\s*[\"'](\\d+)x\\d+", RegexOption.IGNORE_CASE)
+
+    suspend fun find(homepage: String): String? = withContext(Dispatchers.IO) {
+        val home = homepage.trim()
+        if (!home.startsWith("http")) return@withContext null
+        val (htmlIcon, size) = runCatching { fromHtml(home) }.getOrNull() ?: (null to 0)
+        if (htmlIcon != null && size >= 64) return@withContext htmlIcon
+        runCatching { google(home) }.getOrNull() ?: htmlIcon
+    }
+
+    private fun fromHtml(home: String): Pair<String?, Int> {
+        val page = Http.fetch(home, 300_000)
+        var best: String? = null
+        var bestScore = -1
+        var bestSize = 0
+        for (m in linkTag.findAll(page.body)) {
+            val tag = m.value
+            val rel = relAttr.find(tag)?.groupValues?.get(1)?.lowercase() ?: continue
+            val href = hrefAttr.find(tag)?.groupValues?.get(1)?.trim() ?: continue
+            if (href.startsWith("data:") || href.substringBefore('?').endsWith(".svg", true)) continue
+            val size = sizesAttr.find(tag)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val score = when {
+                "apple-touch-icon" in rel -> 10_000 + size
+                "icon" in rel -> size
+                else -> continue
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestSize = if ("apple-touch-icon" in rel) maxOf(size, 120) else size
+                best = runCatching { URL(URL(page.finalUrl), href).toString() }.getOrNull()
+            }
+        }
+        return best to bestSize
+    }
+
+    private fun google(home: String): String {
+        val host = URL(home).host
+        val u = "https://www.google.com/s2/favicons?domain=$host&sz=128"
+        Http.get(u, 1) // хвърля грешка (404), ако Google няма икона
+        return u
     }
 }
 
@@ -201,7 +290,7 @@ object RadioBrowser {
             val id = o.optString("stationuuid").ifBlank { url }
             if (url.isBlank() || name.isBlank()) continue
             if (!names.add(name.lowercase()) || !ids.add(id)) continue
-            out += Station(id, name, url, o.optString("favicon").trim(), o.optString("tags"))
+            out += Station(id, name, url, o.optString("favicon").trim(), o.optString("tags"), o.optString("homepage").trim())
         }
         return out
     }

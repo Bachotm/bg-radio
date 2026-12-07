@@ -6,6 +6,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.LaunchedEffect
+import kotlin.math.roundToInt
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -93,6 +100,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(
                 colorScheme = darkColorScheme(
                     primary = Color(0xFF66BB6A),
+                    onPrimary = Color(0xFF0B2E0F),
                     secondary = Color(0xFFEF5350),
                     background = Color(0xFF121212),
                     surface = Color(0xFF121212),
@@ -122,7 +130,21 @@ fun RadioScreen(vm: RadioViewModel) {
     val error by vm.error.collectAsState()
     val volume by vm.volume.collectAsState()
     val settings by vm.settings.collectAsState()
+    val logos by vm.logos.collectAsState()
+    val message by vm.message.collectAsState()
     var showSettings by remember { mutableStateOf(false) }
+    var logoFor by remember { mutableStateOf<Station?>(null) }
+    val context = LocalContext.current
+
+    LaunchedEffect(message) {
+        message?.let {
+            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            vm.clearMessage()
+        }
+    }
+
+    fun logoOf(st: Station) = logos[st.id]?.takeIf { it.isNotBlank() } ?: st.favicon.takeIf { it.isNotBlank() }
+    val artwork = np.artwork ?: np.station?.let { logoOf(it) }
 
     val favIds = favorites.map { it.id }.toSet()
     val isFav = np.station?.id in favIds
@@ -132,10 +154,10 @@ fun RadioScreen(vm: RadioViewModel) {
             val landscape = maxWidth > maxHeight
             val player: @Composable (Modifier) -> Unit = { mod ->
                 NowPlayingPane(
-                    np = np, volume = volume, isFav = isFav, landscape = landscape,
+                    np = np, artwork = artwork, volume = volume, maxVolume = vm.maxVolume,
+                    isFav = isFav, landscape = landscape,
                     onToggle = vm::togglePlay,
-                    onVolume = vm::setVolumeLive,
-                    onVolumeDone = vm::saveVolume,
+                    onVolume = vm::setVolume,
                     onFav = { np.station?.let(vm::toggleFavorite) },
                     onSettings = { showSettings = true },
                     modifier = mod,
@@ -145,7 +167,9 @@ fun RadioScreen(vm: RadioViewModel) {
                 StationsPane(
                     favorites = favorites, all = all, favIds = favIds,
                     currentId = np.station?.id, loading = loading, error = error,
+                    logoOf = ::logoOf,
                     onPlay = vm::play, onFav = vm::toggleFavorite, onReload = vm::loadStations,
+                    onLongPress = { logoFor = it },
                     modifier = mod,
                 )
             }
@@ -164,6 +188,17 @@ fun RadioScreen(vm: RadioViewModel) {
         }
     }
 
+    logoFor?.let { st ->
+        LogoDialog(
+            station = st,
+            logo = logoOf(st),
+            onUrl = { vm.setLogoUrl(st, it) },
+            onPicked = { vm.setLogoFromUri(st, it) },
+            onAuto = { vm.findLogoNow(st) },
+            onDismiss = { logoFor = null },
+        )
+    }
+
     if (showSettings) {
         SettingsDialog(
             settings = settings,
@@ -180,22 +215,21 @@ fun RadioScreen(vm: RadioViewModel) {
 @Composable
 fun NowPlayingPane(
     np: NowPlaying,
-    volume: Float,
+    artwork: String?,
+    volume: Int,
+    maxVolume: Int,
     isFav: Boolean,
     landscape: Boolean,
     onToggle: () -> Unit,
-    onVolume: (Float) -> Unit,
-    onVolumeDone: () -> Unit,
+    onVolume: (Int) -> Unit,
     onFav: () -> Unit,
     onSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     Column(
         modifier
             .background(Brush.verticalGradient(listOf(Color(0xFF1B3A1E), MaterialTheme.colorScheme.background)))
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .let { if (landscape) it.verticalScroll(rememberScrollState()) else it },
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -209,75 +243,111 @@ fun NowPlayingPane(
             IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, contentDescription = "Настройки") }
         }
 
-        // Обложка
-        Box(
-            Modifier
-                .widthIn(max = if (landscape) 220.dp else 260.dp)
-                .fillMaxWidth(if (landscape) 0.7f else 0.62f)
-                .aspectRatio(1f)
-                .clip(RoundedCornerShape(16.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.Filled.Radio, null, Modifier.size(72.dp), tint = Color.Gray)
-            if (np.artwork != null) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context).data(np.artwork).crossfade(600).build(),
-                    contentDescription = "Обложка",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        Text(
-            np.title ?: if (np.station == null) "Изберете станция" else "",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            np.artist ?: "",
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
-        if (np.hasError) {
-            Text("Няма връзка със станцията – опитвам отново…", color = MaterialTheme.colorScheme.secondary,
-                style = MaterialTheme.typography.bodySmall)
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            IconButton(onClick = onFav, enabled = np.station != null) {
-                Icon(
-                    if (isFav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                    contentDescription = "Любима",
-                    tint = if (isFav) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            FilledIconButton(onClick = onToggle, modifier = Modifier.size(64.dp)) {
-                when {
-                    np.isBuffering -> CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp,
-                        color = MaterialTheme.colorScheme.onPrimary)
-                    np.isPlaying -> Icon(Icons.Filled.Stop, "Спри", Modifier.size(36.dp))
-                    else -> Icon(Icons.Filled.PlayArrow, "Пусни", Modifier.size(36.dp))
+        if (landscape) {
+            // Обложката отляво, заема наличната височина; текст и бутони отдясно
+            Row(
+                Modifier.weight(1f).fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Cover(artwork, Modifier.fillMaxHeight().aspectRatio(1f, matchHeightConstraintsFirst = true))
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    TrackText(np)
+                    Spacer(Modifier.height(8.dp))
+                    Controls(np, isFav, onToggle, onFav)
                 }
             }
-            Spacer(Modifier.width(48.dp))
+        } else {
+            Cover(
+                artwork,
+                Modifier.widthIn(max = 260.dp).fillMaxWidth(0.62f).aspectRatio(1f),
+            )
+            Spacer(Modifier.height(10.dp))
+            TrackText(np)
+            Controls(np, isFav, onToggle, onFav)
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.AutoMirrored.Filled.VolumeDown, null)
-            Slider(
-                value = volume,
-                onValueChange = onVolume,
-                onValueChangeFinished = onVolumeDone,
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+        VolumeRow(volume, maxVolume, onVolume)
+    }
+}
+
+@Composable
+private fun Cover(artwork: String?, modifier: Modifier) {
+    val context = LocalContext.current
+    Box(
+        modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.Filled.Radio, null, Modifier.size(64.dp), tint = Color.Gray)
+        if (artwork != null) {
+            AsyncImage(
+                model = ImageRequest.Builder(context).data(artwork).crossfade(600).build(),
+                contentDescription = "Обложка",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
             )
-            Icon(Icons.AutoMirrored.Filled.VolumeUp, null)
         }
+    }
+}
+
+@Composable
+private fun TrackText(np: NowPlaying) {
+    Text(
+        np.title ?: if (np.station == null) "Изберете станция" else "",
+        style = MaterialTheme.typography.titleLarge,
+        fontWeight = FontWeight.SemiBold,
+        textAlign = TextAlign.Center,
+        maxLines = 2, overflow = TextOverflow.Ellipsis,
+    )
+    Text(
+        np.artist ?: "",
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
+    if (np.hasError) {
+        Text(
+            "Няма връзка със станцията – опитвам отново…",
+            color = MaterialTheme.colorScheme.secondary,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+@Composable
+private fun Controls(np: NowPlaying, isFav: Boolean, onToggle: () -> Unit, onFav: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+        IconButton(onClick = onFav, enabled = np.station != null) {
+            Icon(
+                if (isFav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                contentDescription = "Любима",
+                tint = if (isFav) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        FilledIconButton(onClick = onToggle, modifier = Modifier.size(64.dp)) {
+            when {
+                np.isBuffering -> CircularProgressIndicator(
+                    Modifier.size(28.dp), strokeWidth = 3.dp, color = MaterialTheme.colorScheme.onPrimary,
+                )
+                np.isPlaying -> Icon(Icons.Filled.Stop, "Спри", Modifier.size(36.dp))
+                else -> Icon(Icons.Filled.PlayArrow, "Пусни", Modifier.size(36.dp))
+            }
+        }
+        Spacer(Modifier.width(48.dp))
+    }
+}
+
+@Composable
+private fun VolumeRow(volume: Int, maxVolume: Int, onVolume: (Int) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.AutoMirrored.Filled.VolumeDown, null)
+        Slider(
+            value = volume.toFloat(),
+            onValueChange = { onVolume(it.roundToInt()) },
+            valueRange = 0f..maxVolume.coerceAtLeast(1).toFloat(),
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+        )
+        Icon(Icons.AutoMirrored.Filled.VolumeUp, null)
     }
 }
 
@@ -291,9 +361,11 @@ fun StationsPane(
     currentId: String?,
     loading: Boolean,
     error: String?,
+    logoOf: (Station) -> String?,
     onPlay: (Station) -> Unit,
     onFav: (Station) -> Unit,
     onReload: () -> Unit,
+    onLongPress: (Station) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -313,7 +385,7 @@ fun StationsPane(
                     modifier = Modifier.fillMaxWidth().padding(32.dp),
                 )
             } else {
-                StationList(favorites, favIds, currentId, onPlay, onFav)
+                StationList(favorites, favIds, currentId, logoOf, onPlay, onFav, onLongPress)
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 12.dp, top = 8.dp)) {
@@ -337,18 +409,21 @@ fun StationsPane(
             val filtered = if (q.isEmpty()) all else all.filter {
                 it.name.contains(q, ignoreCase = true) || it.tags.contains(q, ignoreCase = true)
             }
-            StationList(filtered, favIds, currentId, onPlay, onFav)
+            StationList(filtered, favIds, currentId, logoOf, onPlay, onFav, onLongPress)
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun StationList(
     stations: List<Station>,
     favIds: Set<String>,
     currentId: String?,
+    logoOf: (Station) -> String?,
     onPlay: (Station) -> Unit,
     onFav: (Station) -> Unit,
+    onLongPress: (Station) -> Unit,
 ) {
     LazyColumn(Modifier.fillMaxSize()) {
         items(stations.distinctBy { it.id }, key = { it.id }) { st ->
@@ -357,7 +432,7 @@ fun StationList(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clickable { onPlay(st) }
+                    .combinedClickable(onClick = { onPlay(st) }, onLongClick = { onLongPress(st) })
                     .background(if (current) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -367,8 +442,9 @@ fun StationList(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(Icons.Filled.Radio, null, tint = Color.Gray)
-                    if (st.favicon.isNotBlank()) {
-                        AsyncImage(model = st.favicon, contentDescription = null,
+                    val logo = logoOf(st)
+                    if (logo != null) {
+                        AsyncImage(model = logo, contentDescription = null,
                             contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                     }
                 }
@@ -440,6 +516,12 @@ fun SettingsDialog(
                     ) { Text(if (overlayGranted) "Разрешението е дадено ✓" else "Дай разрешение") }
                 }
 
+                Text(
+                    "Съвет: задръжте пръст върху станция, за да ѝ зададете лого.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
                 HorizontalDivider(Modifier.padding(vertical = 12.dp))
                 Text("Добави станция ръчно", style = MaterialTheme.typography.titleSmall)
                 OutlinedTextField(name, { name = it }, label = { Text("Име") }, singleLine = true,
@@ -468,3 +550,44 @@ private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
 }
 
 private fun canDrawOverlays(context: Context) = Settings.canDrawOverlays(context)
+
+@Composable
+fun LogoDialog(
+    station: Station,
+    logo: String?,
+    onUrl: (String) -> Unit,
+    onPicked: (Uri) -> Unit,
+    onAuto: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var url by remember { mutableStateOf("") }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) onPicked(uri)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Готово") } },
+        title = { Text("Лого – ${station.name}", maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+                Cover(logo, Modifier.size(96.dp))
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { pick.launch("image/*") }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Избери снимка от телефона")
+                }
+                TextButton(onClick = onAuto, modifier = Modifier.fillMaxWidth()) {
+                    Text("Търси автоматично в сайта на станцията")
+                }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                OutlinedTextField(
+                    url, { url = it }, label = { Text("или адрес на картинка (https…)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                TextButton(
+                    onClick = { onUrl(url); url = "" },
+                    enabled = url.trim().startsWith("http"),
+                ) { Text("Използвай адреса") }
+            }
+        },
+    )
+}
