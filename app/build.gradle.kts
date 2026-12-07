@@ -12,8 +12,20 @@ android {
         applicationId = "bg.bacho.radio"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
+    }
+
+    // Постоянен ключ от тайните KEYSTORE_BASE64 / KEYSTORE_PASSWORD в GitHub (вж. workflow)
+    val ksPassword = System.getenv("KEYSTORE_PASSWORD")
+    val ksFile = rootProject.file("release.jks")
+    signingConfigs {
+        create("release") {
+            storeFile = ksFile
+            storePassword = ksPassword
+            keyAlias = "bgradio"
+            keyPassword = ksPassword
+        }
     }
 
     buildTypes {
@@ -21,8 +33,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Подписва се с debug ключа, за да може да се инсталира директно
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (ksPassword.isNullOrBlank() || !ksFile.exists()) signingConfigs.getByName("debug")
+            else signingConfigs.getByName("release")
         }
     }
     compileOptions {
