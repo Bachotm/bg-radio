@@ -2,7 +2,19 @@ package bg.bacho.radio
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
+import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import java.util.concurrent.atomic.AtomicLong
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -27,6 +39,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     private var session: MediaSession? = null
@@ -39,10 +52,44 @@ class PlaybackService : MediaSessionService() {
     private var artJob: Job? = null
     private var retries = 0
 
+    // връзка: watchdog при дълго буфериране и повторно свързване при нова мрежа
+    private var watchdog: Job? = null
+    private var retryJob: Job? = null
+    private var connectivity: ConnectivityManager? = null
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            scope.launch {
+                delay(1500)
+                if (player.playerError != null || stuckBuffering()) reconnect()
+            }
+        }
+    }
+
+    // измерване на битрейта по изтеглените байтове, когато потокът не го праща
+    private val bytesLoaded = AtomicLong()
+    private var headerKbps = 0
+    private var measureJob: Job? = null
+    private var bufferEvents = 0
+    private val transferListener = object : TransferListener {
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+            if (isNetwork) bytesLoaded.addAndGet(bytesTransferred.toLong())
+        }
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+    }
+
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        val http = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true) // http <-> https пренасочвания на потоците
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(10_000)
+            .setUserAgent("BgRadio/1.5 (Android)")
+        val dataSource = DefaultDataSource.Factory(this, http).setTransferListener(transferListener)
         player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -66,11 +113,15 @@ class PlaybackService : MediaSessionService() {
 
         // силата се управлява от системата (STREAM_MUSIC), плейърът е винаги на 100%
         player.volume = 1f
+
+        connectivity = getSystemService(ConnectivityManager::class.java)
+        runCatching { connectivity?.registerDefaultNetworkCallback(netCallback) }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onDestroy() {
+        runCatching { connectivity?.unregisterNetworkCallback(netCallback) }
         scope.cancel()
         session?.run {
             player.release()
@@ -97,6 +148,8 @@ class PlaybackService : MediaSessionService() {
                 lastTitle = null
                 artJob?.cancel()
                 retries = 0
+                headerKbps = 0
+                measureJob?.cancel()
             }
         }
 
@@ -119,26 +172,81 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
             }
-            if (kbps in 8..2000) scope.launch { prefs.setBitrate(id, kbps) }
+            if (kbps in 8..2000) {
+                headerKbps = kbps
+                measureJob?.cancel()
+                scope.launch { prefs.setBitrate(id, kbps) }
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_READY) retries = 0
-        }
-
-        override fun onPlayerError(error: PlaybackException) {
-            // Радио потоците понякога прекъсват – опитваме отново
-            if (retries >= 10) return
-            retries++
-            val wait = 2000L * retries.coerceAtMost(5)
-            scope.launch {
-                delay(wait)
-                if (player.playerError != null && player.mediaItemCount > 0) {
-                    player.prepare()
-                    player.play()
+            watchdog?.cancel()
+            when (playbackState) {
+                Player.STATE_READY -> {
+                    retries = 0
+                    if (headerKbps == 0 && measureJob?.isActive != true) startMeasure()
+                }
+                Player.STATE_BUFFERING -> {
+                    bufferEvents++
+                    // ако виси над 20 s (смяна на клетка, лош сигнал) – свързваме наново
+                    if (player.playWhenReady) watchdog = scope.launch {
+                        delay(20_000)
+                        if (stuckBuffering()) reconnect()
+                    }
+                }
+                Player.STATE_ENDED -> {
+                    // живо радио не трябва да "свършва" – сървърът е затворил връзката
+                    if (player.playWhenReady) {
+                        val wait = minOf(1000L * (retries + 1), 10_000L)
+                        retries++
+                        scope.launch { delay(wait); if (player.playbackState == Player.STATE_ENDED) reconnect() }
+                    }
                 }
             }
         }
+
+        override fun onPlayerError(error: PlaybackException) {
+            // опитваме отново без ограничение, докато потребителят не спре
+            retryJob?.cancel()
+            val wait = minOf(2000L * (retries + 1), 10_000L)
+            retries++
+            retryJob = scope.launch {
+                delay(wait)
+                if (player.playerError != null) reconnect()
+            }
+        }
+    }
+
+    private fun stuckBuffering() = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+
+    private fun reconnect() {
+        if (player.mediaItemCount == 0) return
+        player.stop()
+        player.seekToDefaultPosition()
+        player.prepare()
+        player.play()
+    }
+
+    /** Мери изтеглените данни 30 s, след като буферът се е напълнил. */
+    private fun startMeasure() {
+        val id = player.currentMediaItem?.mediaId ?: return
+        measureJob = scope.launch {
+            delay(45_000)
+            val events = bufferEvents
+            val b0 = bytesLoaded.get()
+            val t0 = SystemClock.elapsedRealtime()
+            delay(30_000)
+            if (player.currentMediaItem?.mediaId != id || !player.isPlaying || events != bufferEvents) return@launch
+            val ms = SystemClock.elapsedRealtime() - t0
+            val kbps = ((bytesLoaded.get() - b0) * 8 / ms).toInt() // bit/ms = kbit/s
+            if (kbps in 8..2000 && headerKbps == 0) prefs.setBitrate(id, roundKbps(kbps))
+        }
+    }
+
+    private fun roundKbps(k: Int): Int {
+        val std = listOf(24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+        val n = std.minBy { kotlin.math.abs(it - k) }
+        return if (kotlin.math.abs(n - k) <= k * 0.12) n else k
     }
 
     private fun onStreamTitle(raw: String?) {
