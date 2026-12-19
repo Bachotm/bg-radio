@@ -344,7 +344,7 @@ object TrackInfo {
 
     /** "Изпълнител - Песен" -> (изпълнител, песен) */
     fun parse(raw: String): Pair<String?, String> {
-        val t = raw.trim()
+        val t = raw.trim().trimEnd('-', ' ').trimStart('-', ' ')
         val i = t.indexOf(" - ")
         return if (i > 0 && i < t.length - 3) t.substring(0, i).trim() to t.substring(i + 3).trim()
         else null to t
@@ -391,8 +391,25 @@ object ArtworkFinder {
     suspend fun findArtistOnly(name: String): String? = withContext(Dispatchers.IO) {
         val key = "artist-only|" + name.lowercase()
         synchronized(cache) { cache[key] }?.let { return@withContext it }
+        var url: String? = null
+        for (candidate in artistCandidates(name)) {
+            url = artistPicture(candidate)
+            if (url != null) break
+        }
+        if (url != null) synchronized(cache) { cache[key] = url }
+        url
+    }
+
+    /** "David Guetta & Bebe Rexha" -> ["David Guetta & Bebe Rexha", "David Guetta", "Bebe Rexha"] */
+    private fun artistCandidates(name: String): List<String> {
+        val parts = name.split(Regex("\\s*(?:&|,|/|\\+|\\bfeat\\.?|\\bft\\.?|\\bfeaturing\\b|\\bvs\\.?|\\bx\\b|(?<=\\s)и(?=\\s)|\\band\\b)\\s*", RegexOption.IGNORE_CASE))
+            .map { it.trim() }.filter { it.length >= 2 }
+        return (listOf(name.trim()) + parts).distinct()
+    }
+
+    private fun artistPicture(name: String): String? {
         val target = loose(name)
-        if (target.length < 3) return@withContext null
+        if (target.length < 3) return null
         val queries = listOf(name.trim(), translit(name.trim())).distinct()
         var url: String? = null
         // 1) снимка на изпълнителя
@@ -420,8 +437,7 @@ object ArtworkFinder {
             }.getOrNull()
             if (url != null) break
         }
-        if (url != null) synchronized(cache) { cache[key] = url }
-        url
+        return url
     }
 
     private val bg = mapOf(

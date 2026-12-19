@@ -25,6 +25,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.extractor.metadata.icy.IcyHeaders
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.extractor.metadata.icy.IcyInfo
+import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
@@ -139,6 +140,23 @@ class PlaybackService : MediaSessionService() {
                 val entry = metadata[i]
                 if (entry is IcyInfo) onStreamTitle(TrackInfo.fromIcy(entry))
             }
+            // HLS/AAC потоци пращат изпълнител и песен като ID3 тагове (TPE1 / TIT2)
+            var id3Artist: String? = null
+            var id3Title: String? = null
+            for (i in 0 until metadata.length()) {
+                val e = metadata[i]
+                if (e is TextInformationFrame) {
+                    val v = e.values.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    when (e.id) {
+                        "TPE1" -> id3Artist = v
+                        "TIT2" -> id3Title = v
+                    }
+                }
+            }
+            if (id3Artist != null || id3Title != null) {
+                if (id3Artist == null) onStreamTitle(id3Title) // може да е "Изпълнител - Песен"
+                else onTrack(id3Artist, id3Title)
+            }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -250,23 +268,35 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun onStreamTitle(raw: String?) {
-        if (raw == null || raw == lastTitle) return
-        val station = Station.fromMediaItem(player.currentMediaItem) ?: return
-        if (raw.equals(station.name, ignoreCase = true)) return
-        lastTitle = raw
-
+        if (raw == null) return
         val (artist, title) = TrackInfo.parse(raw)
-        updateCurrentItem(title, artist, station.favicon)
+        if (artist == null) onTrack(null, title) else onTrack(artist, title)
+    }
+
+    /** Изпълнител + песен, или само едно име (тогава го третираме като изпълнител). */
+    private fun onTrack(artistIn: String?, titleIn: String?) {
+        val artist = artistIn?.trim()?.takeIf { it.isNotEmpty() }
+        val title = titleIn?.trim()?.trimEnd('-', ' ')?.takeIf { it.isNotEmpty() }
+        val key = "${artist.orEmpty()}|${title.orEmpty()}"
+        if ((artist == null && title == null) || key == lastTitle) return
+        val station = Station.fromMediaItem(player.currentMediaItem) ?: return
+        if (artist == null && title.equals(station.name, ignoreCase = true)) return
+        lastTitle = key
+
+        val onlyName = if (artist == null || title == null) artist ?: title else null
+        if (onlyName != null) updateCurrentItem(null, onlyName, station.favicon)
+        else updateCurrentItem(title, artist, station.favicon)
 
         artJob?.cancel()
         artJob = scope.launch {
-            if (artist != null) {
-                val art = ArtworkFinder.find(artist, title)
-                if (art != null && lastTitle == raw) updateCurrentItem(title, artist, art)
+            val art = if (onlyName != null) {
+                ArtworkFinder.findArtistOnly(onlyName)
             } else {
-                // само едно име – ако е изпълнител, показваме снимката му
-                val art = ArtworkFinder.findArtistOnly(title)
-                if (art != null && lastTitle == raw) updateCurrentItem(null, title, art)
+                ArtworkFinder.find(artist!!, title!!)
+            }
+            if (art != null && lastTitle == key) {
+                if (onlyName != null) updateCurrentItem(null, onlyName, art)
+                else updateCurrentItem(title, artist, art)
             }
         }
     }
