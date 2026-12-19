@@ -391,16 +391,35 @@ object ArtworkFinder {
     suspend fun findArtistOnly(name: String): String? = withContext(Dispatchers.IO) {
         val key = "artist-only|" + name.lowercase()
         synchronized(cache) { cache[key] }?.let { return@withContext it }
-        val target = norm(name)
+        val target = loose(name)
         if (target.length < 3) return@withContext null
-        val url = runCatching {
-            val o = JSONObject(Http.get("https://api.deezer.com/search/artist?limit=5&q=${enc(name.trim())}"))
-            val arr = o.optJSONArray("data") ?: return@runCatching null
-            (0 until arr.length()).map { arr.getJSONObject(it) }
-                .firstOrNull { norm(it.optString("name")) == target }
-                ?.optString("picture_xl")
-                ?.takeIf { it.isNotBlank() && !it.contains("/artist//") }
-        }.getOrNull()
+        val queries = listOf(name.trim(), translit(name.trim())).distinct()
+        var url: String? = null
+        // 1) снимка на изпълнителя
+        for (q in queries) {
+            url = runCatching {
+                val o = JSONObject(Http.get("https://api.deezer.com/search/artist?limit=10&q=${enc(q)}"))
+                val arr = o.optJSONArray("data") ?: return@runCatching null
+                (0 until arr.length()).map { arr.getJSONObject(it) }
+                    .filter { loose(it.optString("name")) == target }
+                    .maxByOrNull { it.optInt("nb_fan") }
+                    ?.optString("picture_xl")
+                    ?.takeIf { it.isNotBlank() && !it.contains("/artist//") }
+            }.getOrNull()
+            if (url != null) break
+        }
+        // 2) обложка на най-популярна песен на изпълнителя
+        if (url == null) for (q in queries) {
+            url = runCatching {
+                val o = JSONObject(Http.get("https://api.deezer.com/search?limit=10&q=${enc(q)}"))
+                val arr = o.optJSONArray("data") ?: return@runCatching null
+                (0 until arr.length()).map { arr.getJSONObject(it) }
+                    .firstOrNull { loose(it.optJSONObject("artist")?.optString("name").orEmpty()) == target }
+                    ?.optJSONObject("album")?.optString("cover_xl")
+                    ?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            if (url != null) break
+        }
         if (url != null) synchronized(cache) { cache[key] = url }
         url
     }
@@ -412,9 +431,27 @@ object ArtworkFinder {
         'ш' to "sh", 'щ' to "sht", 'ъ' to "a", 'ь' to "y", 'ю' to "yu", 'я' to "ya",
     )
 
-    private fun norm(s: String): String = buildString {
-        for (ch in s.lowercase()) append(bg[ch] ?: ch.toString())
-    }.replace(Regex("[^a-z0-9]"), "")
+    private fun translit(s: String): String = buildString {
+        for (ch in s) {
+            val lower = ch.lowercaseChar()
+            val t = bg[lower]
+            if (t == null) append(ch)
+            else append(if (ch.isUpperCase()) t.replaceFirstChar { it.uppercaseChar() } else t)
+        }
+    }
+
+    /**
+     * Груб "фонетичен" ключ, за да съвпадат различни изписвания:
+     * Джордан = Dzhordan = Jordan, Цветелина = Tsvetelina = Cvetelina, Христо = Hristo = Khristo.
+     */
+    private fun loose(s: String): String = translit(s.lowercase())
+        .lowercase()
+        .replace(Regex("[^a-z0-9]"), "")
+        .replace("dzh", "j").replace("dj", "j").replace("zh", "j")
+        .replace("kh", "h").replace("ts", "c").replace("tz", "c")
+        .replace("sht", "st").replace("sh", "s").replace("ch", "c")
+        .replace("yu", "u").replace("iu", "u").replace("ya", "a").replace("ia", "a")
+        .replace("y", "i").replace("w", "v")
 
     private fun itunes(term: String, country: String): String? {
         val o = JSONObject(Http.get("https://itunes.apple.com/search?term=${enc(term)}&media=music&entity=song&limit=1&country=$country"))
