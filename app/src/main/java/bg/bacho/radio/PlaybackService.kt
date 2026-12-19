@@ -9,6 +9,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.extractor.metadata.icy.IcyHeaders
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.extractor.metadata.icy.IcyInfo
 import androidx.media3.session.MediaSession
@@ -98,6 +100,28 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
+        /** Записва реалния битрейт на потока (от icy-br или от формата). */
+        override fun onTracksChanged(tracks: Tracks) {
+            val id = player.currentMediaItem?.mediaId ?: return
+            var kbps = 0
+            for (g in tracks.groups) {
+                for (i in 0 until g.length) {
+                    val f = g.getTrackFormat(i)
+                    f.metadata?.let { md ->
+                        for (j in 0 until md.length()) {
+                            val e = md[j]
+                            if (e is IcyHeaders && e.bitrate > 0) kbps = e.bitrate / 1000
+                        }
+                    }
+                    if (kbps == 0) {
+                        val b = if (f.averageBitrate > 0) f.averageBitrate else f.bitrate
+                        if (b > 0) kbps = b / 1000
+                    }
+                }
+            }
+            if (kbps in 8..2000) scope.launch { prefs.setBitrate(id, kbps) }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY) retries = 0
         }
@@ -127,15 +151,20 @@ class PlaybackService : MediaSessionService() {
         updateCurrentItem(title, artist, station.favicon)
 
         artJob?.cancel()
-        if (artist == null) return
         artJob = scope.launch {
-            val art = ArtworkFinder.find(artist, title)
-            if (art != null && lastTitle == raw) updateCurrentItem(title, artist, art)
+            if (artist != null) {
+                val art = ArtworkFinder.find(artist, title)
+                if (art != null && lastTitle == raw) updateCurrentItem(title, artist, art)
+            } else {
+                // само едно име – ако е изпълнител, показваме снимката му
+                val art = ArtworkFinder.findArtistOnly(title)
+                if (art != null && lastTitle == raw) updateCurrentItem(null, title, art)
+            }
         }
     }
 
     /** Обновява заглавие/изпълнител/обложка – видими в приложението, известието и колата. */
-    private fun updateCurrentItem(title: String, artist: String?, artwork: String?) {
+    private fun updateCurrentItem(title: String?, artist: String?, artwork: String?) {
         val item = player.currentMediaItem ?: return
         val md = item.mediaMetadata.buildUpon()
             .setTitle(title)

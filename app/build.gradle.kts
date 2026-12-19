@@ -12,8 +12,8 @@ android {
         applicationId = "bg.bacho.radio"
         minSdk = 24
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
 
     // Постоянен ключ от тайните KEYSTORE_BASE64 / KEYSTORE_PASSWORD в GitHub (вж. workflow)

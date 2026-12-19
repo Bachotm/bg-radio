@@ -34,10 +34,13 @@ data class Station(
     val favicon: String = "",
     val tags: String = "",
     val homepage: String = "",
+    val bitrate: Int = 0,   // kbps, 0 = неизвестен
+    val codec: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("url", url)
         .put("favicon", favicon).put("tags", tags).put("homepage", homepage)
+        .put("bitrate", bitrate).put("codec", codec)
 
     fun toMediaItem(): MediaItem {
         val uri = Uri.parse(url)
@@ -70,6 +73,8 @@ data class Station(
             favicon = o.optString("favicon"),
             tags = o.optString("tags"),
             homepage = o.optString("homepage"),
+            bitrate = o.optInt("bitrate"),
+            codec = o.optString("codec"),
         )
 
         fun fromMediaItem(item: MediaItem?): Station? {
@@ -103,6 +108,7 @@ class Prefs(context: Context) {
         val FAVORITES = stringPreferencesKey("favorites")
         val LAST = stringPreferencesKey("last_station")
         val LOGOS = stringPreferencesKey("logos")
+        val BITRATES = stringPreferencesKey("bitrates")
         val AUTOPLAY_BOOT = booleanPreferencesKey("autoplay_boot")
         val AUTOPLAY_OPEN = booleanPreferencesKey("autoplay_open")
         val CACHE = stringPreferencesKey("stations_cache")
@@ -115,6 +121,20 @@ class Prefs(context: Context) {
     val lastStation: Flow<Station?> = ds.data.map { p ->
         p[K.LAST]?.let { runCatching { Station.fromJson(JSONObject(it)) }.getOrNull() }
     }
+    /** id на станция -> реален битрейт (kbps), измерен при слушане */
+    val bitrates: Flow<Map<String, Int>> = ds.data.map { p ->
+        parseMap(p[K.BITRATES]).mapNotNull { (k, v) -> v.toIntOrNull()?.let { k to it } }.toMap()
+    }
+
+    suspend fun setBitrate(id: String, kbps: Int) {
+        ds.edit { p ->
+            val m = parseMap(p[K.BITRATES]).toMutableMap()
+            if (m[id] == kbps.toString()) return@edit
+            m[id] = kbps.toString()
+            p[K.BITRATES] = JSONObject(m as Map<*, *>).toString()
+        }
+    }
+
     val settings: Flow<AppSettings> = ds.data.map {
         AppSettings(it[K.AUTOPLAY_BOOT] ?: true, it[K.AUTOPLAY_OPEN] ?: true)
     }
@@ -290,7 +310,10 @@ object RadioBrowser {
             val id = o.optString("stationuuid").ifBlank { url }
             if (url.isBlank() || name.isBlank()) continue
             if (!names.add(name.lowercase()) || !ids.add(id)) continue
-            out += Station(id, name, url, o.optString("favicon").trim(), o.optString("tags"), o.optString("homepage").trim())
+            out += Station(
+                id, name, url, o.optString("favicon").trim(), o.optString("tags"),
+                o.optString("homepage").trim(), o.optInt("bitrate"), o.optString("codec").trim(),
+            )
         }
         return out
     }
@@ -360,6 +383,38 @@ object ArtworkFinder {
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    /**
+     * Заглавие без " - " (често е само изпълнител). Връща снимка на изпълнителя
+     * само ако името съвпада точно (вкл. кирилица <-> латиница), за да няма грешни снимки.
+     */
+    suspend fun findArtistOnly(name: String): String? = withContext(Dispatchers.IO) {
+        val key = "artist-only|" + name.lowercase()
+        synchronized(cache) { cache[key] }?.let { return@withContext it }
+        val target = norm(name)
+        if (target.length < 3) return@withContext null
+        val url = runCatching {
+            val o = JSONObject(Http.get("https://api.deezer.com/search/artist?limit=5&q=${enc(name.trim())}"))
+            val arr = o.optJSONArray("data") ?: return@runCatching null
+            (0 until arr.length()).map { arr.getJSONObject(it) }
+                .firstOrNull { norm(it.optString("name")) == target }
+                ?.optString("picture_xl")
+                ?.takeIf { it.isNotBlank() && !it.contains("/artist//") }
+        }.getOrNull()
+        if (url != null) synchronized(cache) { cache[key] = url }
+        url
+    }
+
+    private val bg = mapOf(
+        'а' to "a", 'б' to "b", 'в' to "v", 'г' to "g", 'д' to "d", 'е' to "e", 'ж' to "zh", 'з' to "z",
+        'и' to "i", 'й' to "y", 'к' to "k", 'л' to "l", 'м' to "m", 'н' to "n", 'о' to "o", 'п' to "p",
+        'р' to "r", 'с' to "s", 'т' to "t", 'у' to "u", 'ф' to "f", 'х' to "h", 'ц' to "ts", 'ч' to "ch",
+        'ш' to "sh", 'щ' to "sht", 'ъ' to "a", 'ь' to "y", 'ю' to "yu", 'я' to "ya",
+    )
+
+    private fun norm(s: String): String = buildString {
+        for (ch in s.lowercase()) append(bg[ch] ?: ch.toString())
+    }.replace(Regex("[^a-z0-9]"), "")
 
     private fun itunes(term: String, country: String): String? {
         val o = JSONObject(Http.get("https://itunes.apple.com/search?term=${enc(term)}&media=music&entity=song&limit=1&country=$country"))

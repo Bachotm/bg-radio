@@ -9,7 +9,11 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.runtime.LaunchedEffect
 import kotlin.math.roundToInt
@@ -131,6 +135,8 @@ fun RadioScreen(vm: RadioViewModel) {
     val volume by vm.volume.collectAsState()
     val settings by vm.settings.collectAsState()
     val logos by vm.logos.collectAsState()
+    val bitrates by vm.bitrates.collectAsState()
+    val byId = remember(all) { all.associateBy { it.id } }
     val message by vm.message.collectAsState()
     var showSettings by remember { mutableStateOf(false) }
     var logoFor by remember { mutableStateOf<Station?>(null) }
@@ -146,6 +152,14 @@ fun RadioScreen(vm: RadioViewModel) {
     fun logoOf(st: Station) = logos[st.id]?.takeIf { it.isNotBlank() } ?: st.favicon.takeIf { it.isNotBlank() }
     val artwork = np.artwork ?: np.station?.let { logoOf(it) }
 
+    // реален битрейт (измерен) > от radio-browser > от записа в любими
+    fun qualityOf(st: Station): Quality {
+        val listed = byId[st.id]
+        val kbps = bitrates[st.id] ?: listed?.bitrate?.takeIf { it > 0 } ?: st.bitrate
+        val codec = listed?.codec?.ifBlank { null } ?: st.codec
+        return Quality(kbps, codec)
+    }
+
     val favIds = favorites.map { it.id }.toSet()
     val isFav = np.station?.id in favIds
 
@@ -154,7 +168,8 @@ fun RadioScreen(vm: RadioViewModel) {
             val landscape = maxWidth > maxHeight
             val player: @Composable (Modifier) -> Unit = { mod ->
                 NowPlayingPane(
-                    np = np, artwork = artwork, volume = volume, maxVolume = vm.maxVolume,
+                    np = np, artwork = artwork, quality = np.station?.let { qualityOf(it) },
+                    volume = volume, maxVolume = vm.maxVolume,
                     isFav = isFav, landscape = landscape,
                     onToggle = vm::togglePlay,
                     onVolume = vm::setVolume,
@@ -168,6 +183,7 @@ fun RadioScreen(vm: RadioViewModel) {
                     favorites = favorites, all = all, favIds = favIds,
                     currentId = np.station?.id, loading = loading, error = error,
                     logoOf = ::logoOf,
+                    qualityOf = ::qualityOf,
                     onPlay = vm::play, onFav = vm::toggleFavorite, onReload = vm::loadStations,
                     onLongPress = { logoFor = it },
                     modifier = mod,
@@ -216,6 +232,7 @@ fun RadioScreen(vm: RadioViewModel) {
 fun NowPlayingPane(
     np: NowPlaying,
     artwork: String?,
+    quality: Quality?,
     volume: Int,
     maxVolume: Int,
     isFav: Boolean,
@@ -238,8 +255,13 @@ fun NowPlayingPane(
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.primary,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f, fill = false),
             )
+            if (quality != null) {
+                Spacer(Modifier.width(10.dp))
+                QualityBadge(quality)
+            }
+            Spacer(Modifier.weight(1f))
             IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, contentDescription = "Настройки") }
         }
 
@@ -377,6 +399,7 @@ fun StationsPane(
     loading: Boolean,
     error: String?,
     logoOf: (Station) -> String?,
+    qualityOf: (Station) -> Quality,
     onPlay: (Station) -> Unit,
     onFav: (Station) -> Unit,
     onReload: () -> Unit,
@@ -400,7 +423,7 @@ fun StationsPane(
                     modifier = Modifier.fillMaxWidth().padding(32.dp),
                 )
             } else {
-                StationList(favorites, favIds, currentId, logoOf, onPlay, onFav, onLongPress)
+                StationList(favorites, favIds, currentId, logoOf, qualityOf, onPlay, onFav, onLongPress)
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 12.dp, top = 8.dp)) {
@@ -424,7 +447,7 @@ fun StationsPane(
             val filtered = if (q.isEmpty()) all else all.filter {
                 it.name.contains(q, ignoreCase = true) || it.tags.contains(q, ignoreCase = true)
             }
-            StationList(filtered, favIds, currentId, logoOf, onPlay, onFav, onLongPress)
+            StationList(filtered, favIds, currentId, logoOf, qualityOf, onPlay, onFav, onLongPress)
         }
     }
 }
@@ -436,6 +459,7 @@ fun StationList(
     favIds: Set<String>,
     currentId: String?,
     logoOf: (Station) -> String?,
+    qualityOf: (Station) -> Quality,
     onPlay: (Station) -> Unit,
     onFav: (Station) -> Unit,
     onLongPress: (Station) -> Unit,
@@ -478,6 +502,7 @@ fun StationList(
                         )
                     }
                 }
+                QualityBadge(qualityOf(st), vertical = true)
                 IconButton(onClick = { onFav(st) }) {
                     Icon(
                         if (fav) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
@@ -605,4 +630,71 @@ fun LogoDialog(
             }
         },
     )
+}
+
+// ================================================================ Качество
+
+data class Quality(val kbps: Int, val codec: String) {
+    /** 0 = неизвестно, 1..4 чертички. AAC/Opus/OGG звучат по-добре при същия битрейт. */
+    val level: Int
+        get() {
+            if (kbps <= 0) return 0
+            val c = codec.uppercase()
+            val eff = if ("AAC" in c || "OPUS" in c || "OGG" in c) kbps * 3 / 2 else kbps
+            return when {
+                eff < 64 -> 1
+                eff < 112 -> 2
+                eff < 192 -> 3
+                else -> 4
+            }
+        }
+
+    val label: String
+        get() = if (kbps <= 0) "?" else "$kbps kbps"
+}
+
+@Composable
+fun QualityBadge(q: Quality, vertical: Boolean = false) {
+    val codec = q.codec.uppercase().replace("AAC+", "AAC+").takeIf { it.isNotBlank() && it != "UNKNOWN" }
+    val text = if (codec != null && q.kbps > 0) "${q.label} $codec" else q.label
+    if (vertical) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(64.dp)) {
+            SignalBars(q.level)
+            Text(
+                text, style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+            )
+        }
+    } else {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SignalBars(q.level)
+            Spacer(Modifier.width(4.dp))
+            Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        }
+    }
+}
+
+/** Чертички като за обхвата на мобилната мрежа. */
+@Composable
+fun SignalBars(level: Int, modifier: Modifier = Modifier.size(width = 22.dp, height = 16.dp)) {
+    val active = when (level) {
+        1 -> Color(0xFFEF5350)
+        2 -> Color(0xFFFFCA28)
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val inactive = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
+    Canvas(modifier) {
+        val n = 4
+        val gap = size.width * 0.1f
+        val w = (size.width - gap * (n - 1)) / n
+        for (i in 0 until n) {
+            val h = size.height * (i + 1) / n
+            drawRoundRect(
+                color = if (i < level) active else inactive,
+                topLeft = Offset(i * (w + gap), size.height - h),
+                size = Size(w, h),
+                cornerRadius = CornerRadius(w * 0.3f),
+            )
+        }
+    }
 }

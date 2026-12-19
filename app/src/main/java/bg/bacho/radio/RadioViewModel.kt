@@ -69,6 +69,8 @@ class RadioViewModel(app: Application) : AndroidViewModel(app) {
         prefs.favorites.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val settings: StateFlow<AppSettings> =
         prefs.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    val bitrates: StateFlow<Map<String, Int>> =
+        prefs.bitrates.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     val logos: StateFlow<Map<String, String>> =
         prefs.logos.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
@@ -101,6 +103,7 @@ class RadioViewModel(app: Application) : AndroidViewModel(app) {
         val artist = md.artist?.toString() ?: item?.mediaMetadata?.artist?.toString() ?: parsedArtist
         val title = (if (parsedArtist != null) parsedTitle else raw)
             ?.takeUnless { station != null && it.equals(station.name, ignoreCase = true) }
+            ?.takeUnless { artist != null && it.equals(artist, ignoreCase = true) }
         nowPlaying.value = NowPlaying(
             station = station,
             title = title,
